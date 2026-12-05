@@ -1453,6 +1453,7 @@ class OutputParser(CodeTracker):
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False):
         self.state = "reasoning" if thinking else "content"
+        self.drop_close = not thinking and self.drop_empty_think
         self.buf = ""
         self.lead = False
         self.rtail = ""              # the last reasoning characters sent (the mention check's context)
@@ -1464,6 +1465,7 @@ class OutputParser(CodeTracker):
 
     trim_newlines = True        # newlines after </think> and before a call are not the answer's text (those after a call never are)
     call_in_reasoning = True    # a call written inside the thinking ends it (Qwen's own parsers take one)
+    drop_empty_think = False    # thinking off: a `</think>` or an empty `<think></think>` opening the reply is not its text
 
     _call_parts: list[str] | None = None
     _call_has_end: bool = False
@@ -1825,6 +1827,18 @@ class OutputParser(CodeTracker):
                 self._track("\n")
                 self._reset_track(keep_fence=True)
             elif self.state == "content":
+                if self.drop_close:                             # the reply's opening, thinking off
+                    head = self.buf.lstrip()
+                    if head.startswith("<think>"):
+                        head = head[len("<think>"):].lstrip()
+                    elif len(head) < len("<think>") and "<think>".startswith(head) and not final:
+                        return out                              # held while it may still become a tag
+                    if len(head) < len(THINK_END) and THINK_END.startswith(head) and not final:
+                        return out
+                    self.drop_close = False
+                    if head.startswith(THINK_END):
+                        self.buf, self.lead = head[len(THINK_END):], True
+                        continue
                 if self.lead:                                   # newlines after </think> or a call
                     stripped = self.buf.lstrip("\n")
                     if not stripped:
