@@ -528,6 +528,58 @@ int admit_wait_cases() {
     check("low, the wait nearly over", ram_admit_waits(RamLevel::Low, kRamAdmitWaitMs - 1), true);
     check("low, the wait over", ram_admit_waits(RamLevel::Low, kRamAdmitWaitMs), false);
     check("critical, the wait over", ram_admit_waits(RamLevel::Critical, kRamAdmitWaitMs), false);
+    // RamAdmitProbe fed one sample every 100 ms: when the wait ends, and whether it gave up
+    struct Sample {
+        RamLevel level;
+        uint64_t avail;
+        MemoryStalls stalls;
+    };
+    const MemoryStalls calm{true, 0.5, 0.2}, busy{true, kRamAdmitStallPct, 3.0}, unknown{},
+        nearly{true, kRamAdmitStallPct - 0.1, 3.0};
+    const uint64_t base = 4ull << 30, step = kRamAdmitRecovery, probe = kRamAdmitProbeMs, limit = kRamAdmitWaitMs;
+    auto probe_case = [&](const char* what, auto sample, uint64_t want_ms, bool want_gave_up,
+                          uint64_t limit_ms = kRamAdmitWaitMs, uint64_t probe_ms = kRamAdmitProbeMs) {
+        RamAdmitProbe p(sample(0).avail);
+        uint64_t ms = 0;
+        for (;; ms += 100) {
+            const Sample s = sample(ms);
+            if (!p.update(s.level, ms, s.avail, s.stalls, limit_ms, probe_ms)) break;
+        }
+        const bool ok = ms == want_ms && p.gave_up == want_gave_up;
+        std::printf("admit probe %-59s ends %5llu ms%s%s\n", what, (unsigned long long) ms,
+                    p.gave_up ? ", gave up" : "", ok ? "" : "   <-- WRONG");
+        fail |= !ok;
+    };
+    probe_case("RAM ok", [&](uint64_t) { return Sample{RamLevel::Ok, base, calm}; }, 0, false);
+    probe_case("low, flat and calm", [&](uint64_t) { return Sample{RamLevel::Low, base, calm}; }, probe, true);
+    probe_case("low, flat, no stall reading", [&](uint64_t) { return Sample{RamLevel::Low, base, unknown}; }, probe, true);
+    probe_case("low, flat, stalls just under the mark",
+               [&](uint64_t) { return Sample{RamLevel::Low, base, nearly}; }, probe, true);
+    probe_case("low, flat, the OS stalls on memory", [&](uint64_t) { return Sample{RamLevel::Low, base, busy}; },
+               limit, false);
+    probe_case("low, rising for three windows, then flat", [&](uint64_t ms) {
+        return Sample{RamLevel::Low, base + (ms / probe < 3 ? ms / probe : 3) * step, calm};
+    }, probe * 4, true);
+    probe_case("low, rising just short of the mark", [&](uint64_t ms) {
+        return Sample{RamLevel::Low, base + ms / probe * (step - 1), calm};
+    }, probe, true);
+    probe_case("low, rising, then back above the floor", [&](uint64_t ms) {
+        return Sample{ms >= 5000 ? RamLevel::Ok : RamLevel::Low, base + ms / probe * step, calm};
+    }, 5000, false);
+    probe_case("low, stalls that clear inside a window keep its verdict", [&](uint64_t ms) {
+        return Sample{RamLevel::Low, base, ms < probe + 500 ? busy : calm};
+    }, probe * 2, true);
+    probe_case("critical, flat and calm", [&](uint64_t) { return Sample{RamLevel::Critical, base, calm}; }, limit, false);
+    probe_case("critical inside the first window, then low", [&](uint64_t ms) {
+        return Sample{ms < probe - 500 ? RamLevel::Critical : RamLevel::Low, base, calm};
+    }, probe, true);
+    probe_case("critical across a window's end, then low", [&](uint64_t ms) {
+        return Sample{ms >= 1000 && ms < probe + 500 ? RamLevel::Critical : RamLevel::Low, base, calm};
+    }, probe * 2, true);
+    probe_case("low, flat and calm, a 500 ms window", [&](uint64_t) { return Sample{RamLevel::Low, base, calm}; },
+               500, true, 1000, 500);
+    probe_case("low, stalls, a 1 s limit", [&](uint64_t) { return Sample{RamLevel::Low, base, busy}; },
+               1000, false, 1000, 500);
     auto cont = [&](const char* what, bool got, bool want) {
         std::printf("admit wait %-60s %s%s\n", what, got ? "continues, no wait" : "a turn, waits",
                     got == want ? "" : "   <-- WRONG");

@@ -206,8 +206,8 @@ Flow Request::restore() {
     // continues is taken out of the cache), then let it come back before the request starts; a STOP ends the
     // wait, and the request then ends as cancelled.  A request that only continues the live conversation by a
     // few tokens (the server's wrap-up after a thinking budget) is part of a reply already streaming: no wait.
-    // RAM that stayed low through a whole wait sits there (the machine's steady state): the requests after it start
-    // at once, until the guard reads RAM back above its floor.
+    // RAM that stayed low through a wait sits there (the machine's steady state): the requests after it start at
+    // once, until the guard reads RAM back above its floor.
     const basalt::platform::RamLevel ram_at_start = basalt::platform::ram_guard_level();
     if (ram_at_start == basalt::platform::RamLevel::Ok) runtime_.ram_low_steady = false;
     if (!runtime_.batch_on() && ram_at_start != basalt::platform::RamLevel::Ok) {
@@ -230,8 +230,12 @@ Flow Request::restore() {
             auto waited = [&] {
                 return (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - w0).count();
             };
-            while (!runtime_.stop_req.load() && !runtime_.stdin_lost.load() &&
-                   basalt::platform::ram_admit_waits(basalt::platform::ram_guard_level(), waited())) {
+            basalt::platform::RamAdmitProbe probe(avail);
+            while (!runtime_.stop_req.load() && !runtime_.stdin_lost.load()) {
+                uint64_t now_avail = 0;
+                basalt::platform::MemoryStalls stalls;
+                const basalt::platform::RamLevel now_level = basalt::platform::ram_guard_level(&now_avail, nullptr, &stalls);
+                if (!probe.update(now_level, waited(), now_avail, stalls)) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 basalt::core::progress_beat();
             }
@@ -257,8 +261,9 @@ Flow Request::restore() {
             else if (!runtime_.stop_req.load() && !runtime_.stdin_lost.load()) {
                 runtime_.ram_low_steady = true;
                 basalt::log::warn("basalt serve", "RAM still low after %.1f s (%llu MiB free < %llu MiB guard): "
-                                  "the request starts, and the next ones start without waiting while it stays low",
-                                  waited() / 1000.0, (unsigned long long) (avail >> 20), (unsigned long long) (floor >> 20));
+                                  "the request starts, and the next ones start without waiting while it stays low%s",
+                                  waited() / 1000.0, (unsigned long long) (avail >> 20), (unsigned long long) (floor >> 20),
+                                  probe.gave_up ? " (it was not coming back)" : "");
             }
             basalt::core::progress_at("request");
         }

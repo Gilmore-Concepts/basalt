@@ -310,6 +310,39 @@ inline bool ram_admit_waits(RamLevel level, uint64_t waited_ms, uint64_t limit_m
     return level != RamLevel::Ok && waited_ms < limit_ms;
 }
 
+/// The window over which a request waiting at admission judges whether RAM is coming back.
+inline constexpr uint64_t kRamAdmitProbeMs = 2000;
+/// How far the reading must rise over one probe window for the wait to go on: RAM another program gives back.
+inline constexpr uint64_t kRamAdmitRecovery = 64ull << 20;
+/// The share of time (`some`, percent) tasks wait on memory at or above which the wait goes on: the OS is reclaiming.
+inline constexpr double kRamAdmitStallPct = 10.0;
+
+/// Whether a request waiting at admission keeps waiting, from the guard's samples. At the end of each probe window the
+/// next window's verdict is taken: the wait goes on when the reading rose by kRamAdmitRecovery over the window, tasks
+/// stall on memory, or the level is `Critical`. A reading that sits flat under the floor with no stalls does not come
+/// back by waiting. `Critical` keeps the full wait.
+struct RamAdmitProbe {
+    uint64_t mark_avail;     ///< the reading when the current window began
+    uint64_t mark_ms = 0;    ///< when the current window began, in ms into the wait
+    bool keep = true;        ///< the current window's verdict
+    bool gave_up = false;    ///< the wait ended on that verdict, not on RAM coming back or the limit
+    explicit RamAdmitProbe(uint64_t avail) : mark_avail(avail) {}
+    /// Feeds one sample taken `waited_ms` into the wait and returns whether the request keeps waiting.
+    bool update(RamLevel level, uint64_t waited_ms, uint64_t avail, const MemoryStalls& stalls,
+                uint64_t limit_ms = kRamAdmitWaitMs, uint64_t probe_ms = kRamAdmitProbeMs) {
+        if (!ram_admit_waits(level, waited_ms, limit_ms)) return false;
+        if (waited_ms >= mark_ms + probe_ms) {
+            keep = level == RamLevel::Critical || avail >= mark_avail + kRamAdmitRecovery ||
+                   (stalls.known && stalls.some >= kRamAdmitStallPct);
+            mark_avail = avail;
+            mark_ms = waited_ms;
+        }
+        if (level == RamLevel::Critical) return true;
+        gave_up = !keep;
+        return keep;
+    }
+};
+
 /// The error a request stops with at RamLevel::Critical: the free RAM `avail` against the floor it fell under
 /// (`hard`, or the guard's `floor` with the stalls that made it critical) and who took the RAM since the engine was
 /// ready: `others` bytes by other programs, `own` by the engine. The budget flag is named only when the engine's own
